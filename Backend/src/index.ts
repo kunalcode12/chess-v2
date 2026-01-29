@@ -36,6 +36,15 @@ app.use(
   })
 );
 
+// app.use(
+//   cors({
+//     origin: true,          // ✅ allow all origins
+//     methods: "*",          // ✅ allow all methods
+//     allowedHeaders: "*",   // ✅ allow all headers
+//     credentials: true
+//   })
+// );
+
 const userRoutes = router;
 app.use('/api/v1/user', userRoutes);
 app.use('/api/v1/game', gameRouter);

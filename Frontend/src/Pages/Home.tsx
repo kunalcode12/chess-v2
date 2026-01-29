@@ -2,9 +2,72 @@ import { Cpu, Users, Zap } from "lucide-react";
 import { FloatingPieces } from "../Components/FloatingPieces";
 import { motion } from "framer-motion";
 import { useNavigate } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { VorldAuthDialog } from "../Components/VorldAuthDialog";
+import { VorldAuthService } from "../lib/authService";
 
 export function Home() {
   const nav = useNavigate();
+  const [isVorldDialogOpen, setIsVorldDialogOpen] = useState(false);
+  const [hasValidVorldAuth, setHasValidVorldAuth] = useState(false);
+  const [checkingVorldAuth, setCheckingVorldAuth] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const validateVorldToken = async () => {
+      if (typeof window === "undefined") return;
+      const token = localStorage.getItem("authToken");
+      if (!token) {
+        setHasValidVorldAuth(false);
+        return;
+      }
+
+      setCheckingVorldAuth(true);
+      try {
+        const auth = new VorldAuthService();
+        const res = await auth.getProfile();
+        if (cancelled) return;
+        setHasValidVorldAuth(!!res.success);
+      } catch {
+        if (!cancelled) setHasValidVorldAuth(false);
+      } finally {
+        if (!cancelled) setCheckingVorldAuth(false);
+      }
+    };
+
+    validateVorldToken();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handlePlayWithVorld = async () => {
+    if (hasValidVorldAuth) {
+      nav("/room");
+      return;
+    }
+
+    // If there is a token but we haven't validated yet (or state is stale), re-check
+    if (typeof window !== "undefined" && localStorage.getItem("authToken") && !checkingVorldAuth) {
+      setCheckingVorldAuth(true);
+      try {
+        const auth = new VorldAuthService();
+        const res = await auth.getProfile();
+        if (res.success) {
+          setHasValidVorldAuth(true);
+          nav("/room");
+          return;
+        }
+      } catch {
+        setHasValidVorldAuth(false);
+      } finally {
+        setCheckingVorldAuth(false);
+      }
+    }
+
+    setIsVorldDialogOpen(true);
+  };
 
   const options = [
     {
@@ -64,17 +127,46 @@ export function Home() {
                 {opt.description}
               </p>
 
-              <button
-                onClick={opt.onClick}
-                className="w-full py-4 bg-gradient-to-r from-indigo-500 to-amber-500 hover:from-indigo-600 hover:to-amber-600 text-white font-bold rounded-2xl shadow-lg transform hover:scale-[1.02] transition-all flex items-center justify-center space-x-2"
-              >
-                <span>{opt.btnText}</span>
-                <Zap className="w-4 h-4 fill-current" />
-              </button>
+              {idx === 1 ? (
+                <div className="w-full flex flex-col sm:flex-row gap-3">
+                  <button
+                    onClick={opt.onClick}
+                    className="w-full sm:flex-1 py-4 bg-gradient-to-r from-indigo-500 to-amber-500 hover:from-indigo-600 hover:to-amber-600 text-white font-bold rounded-2xl shadow-lg transform hover:scale-[1.02] transition-all flex items-center justify-center space-x-2"
+                  >
+                    <span>{opt.btnText}</span>
+                    <Zap className="w-4 h-4 fill-current" />
+                  </button>
+
+                  <button
+                    onClick={handlePlayWithVorld}
+                    className="w-full sm:flex-1 py-4 bg-gradient-to-r from-rose-500 to-pink-500 hover:from-rose-600 hover:to-pink-600 text-white font-bold rounded-2xl shadow-lg transform hover:scale-[1.02] transition-all flex items-center justify-center space-x-2"
+                  >
+                    <span>Play with Vorld</span>
+                    <Zap className="w-4 h-4 fill-current" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  onClick={opt.onClick}
+                  className="w-full py-4 bg-gradient-to-r from-indigo-500 to-amber-500 hover:from-indigo-600 hover:to-amber-600 text-white font-bold rounded-2xl shadow-lg transform hover:scale-[1.02] transition-all flex items-center justify-center space-x-2"
+                >
+                  <span>{opt.btnText}</span>
+                  <Zap className="w-4 h-4 fill-current" />
+                </button>
+              )}
             </div>
           </motion.div>
         ))}
       </div>
+
+      <VorldAuthDialog
+        isOpen={isVorldDialogOpen}
+        onClose={() => setIsVorldDialogOpen(false)}
+        onSuccess={() => {
+          setIsVorldDialogOpen(false);
+          nav("/room");
+        }}
+      />
     </section>
   );
 }

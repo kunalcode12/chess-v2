@@ -1,4 +1,4 @@
-import { useState} from "react";
+import { useEffect, useState} from "react";
 import { Menu, X, Crown, Moon, Sun, LogOut, User, ArrowLeft } from "lucide-react";
 import { Button } from "../Components/Button";
 import { useThemeStore } from "../stores/useThemeStore";
@@ -8,6 +8,8 @@ import { useUserQuery } from "../hooks/useUserQuery";
 import { ConfirmDialog } from "../Components/ConfirmDialog";
 import { useComputerGameStore } from "../stores/useComputerGameStore";
 import { computerSocketManager } from "../lib/ComputerSocketManager";
+import { VorldAuthService } from "../lib/authService";
+import { VorldAuthDialog } from "./VorldAuthDialog";
 
 // 🎯 FIX: Define a prop interface/type for better readability and safety (optional but good practice)
 interface NavbarProps {
@@ -19,6 +21,9 @@ export function Navbar({ variant }: NavbarProps) {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [showBackDialog, setShowBackDialog] = useState(false);
   const [showLogoutDialog, setShowLogoutDialog] = useState(false); 
+  const [vorldEmail, setVorldEmail] = useState<string | null>(null);
+  const [isVorldLoading, setIsVorldLoading] = useState(false);
+  const [isVorldDialogOpen, setIsVorldDialogOpen] = useState(false);
   
   // initTheme is intentionally removed, as requested
   const { isDarkMode, toggleDarkMode } = useThemeStore();
@@ -28,8 +33,64 @@ export function Navbar({ variant }: NavbarProps) {
   const nav = useNavigate();
   const location = useLocation();
   const { mutate: logout, isPending } = useLogoutMutation();
+  const isVorldAuthenticated = !!vorldEmail;
 
-  // useEffect hook is intentionally removed, as requested
+  useEffect(() => {
+    let cancelled = false;
+
+    const loadProfile = async () => {
+      if (typeof window === "undefined") return;
+      const token = localStorage.getItem("authToken");
+      if (!token) {
+        setVorldEmail(null);
+        return;
+      }
+
+      setIsVorldLoading(true);
+      try {
+        const auth = new VorldAuthService();
+        const res = await auth.getProfile();
+        console.log("res loadProfile", res);
+        if (cancelled) return;
+        if (res.success) {
+          const profile: any = res.data?.data;
+          console.log("profile", profile);
+          const email =
+            profile?.profile?.email ?? null;
+          setVorldEmail(email);
+        } else {
+          setVorldEmail(null);
+        }
+      } catch {
+        if (!cancelled) setVorldEmail(null);
+      } finally {
+        if (!cancelled) setIsVorldLoading(false);
+      }
+    };
+
+    loadProfile();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleVorldAuthSuccess = async () => {
+    setIsVorldDialogOpen(false);
+    setIsVorldLoading(true);
+    try {
+      const auth = new VorldAuthService();
+      const res = await auth.getProfile();
+      console.log("res", res);
+      const profile: any = res.data?.data ?? res.data;
+      const email =
+        profile?.email ?? profile?.user?.email ?? profile?.data?.email ?? null;
+      setVorldEmail(email);
+    } catch {
+      // ignore
+    } finally {
+      setIsVorldLoading(false);
+    }
+  };
 
   // Links only show up on the root landing page (/)
   // This ensures no Features/Contact links show on /about
@@ -73,6 +134,20 @@ export function Navbar({ variant }: NavbarProps) {
     logout();
     setShowLogoutDialog(false);
     setIsMenuOpen(false);
+  };
+
+  const handleVorldLogout = async () => {
+    try {
+      const auth = new VorldAuthService();
+      await auth.logout();
+    } finally {
+      if (typeof window !== "undefined") {
+        localStorage.removeItem("authToken");
+        localStorage.removeItem("refreshToken");
+      }
+      setVorldEmail(null);
+      setIsMenuOpen(false);
+    }
   };
 
   const handleBackClick = () => {
@@ -130,26 +205,7 @@ export function Navbar({ variant }: NavbarProps) {
 
             {/* CENTER LINKS */}
             {/* showLandingLinks is false on /about, so links are hidden here */}
-            {showLandingLinks && (
-              <nav className="hidden md:flex items-center space-x-8 lg:space-x-12 absolute left-1/2 -translate-x-1/2">
-                <a 
-                  href="#features"
-                  className="font-medium text-amber-700 dark:text-amber-400 hover:text-orange-600 dark:hover:text-orange-400
-                             transition-all relative after:absolute after:bottom-0 after:left-0 after:w-0 after:h-0.5
-                             after:bg-gradient-to-r after:from-orange-500 after:to-amber-500 hover:after:w-full"
-                >
-                  Features
-                </a>
-                <a 
-                  onClick={scrollToFooter}
-                  className="font-medium cursor-pointer text-amber-700 dark:text-amber-400 hover:text-orange-600 dark:hover:text-orange-400
-                             transition-all relative after:absolute after:bottom-0 after:left-0 after:w-0 after:h-0.5
-                             after:bg-gradient-to-r after:from-orange-500 after:to-amber-500 hover:after:w-full"
-                >
-                  Contact
-                </a>
-              </nav>
-            )}
+           
 
             {/* RIGHT SECTION */}
             <div className="flex items-center space-x-2 lg:space-x-3">
@@ -160,6 +216,30 @@ export function Navbar({ variant }: NavbarProps) {
                   onClick={toggleDarkMode}
                   icon={isDarkMode ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
                 />
+
+                {/* Vorld auth controls (desktop) */}
+                {isVorldAuthenticated ? (
+                  <div className="flex items-center space-x-2">
+                    <span className="text-xs font-medium px-3 py-2 rounded-xl bg-white/70 dark:bg-slate-900/60 border border-amber-200 dark:border-amber-700 text-slate-700 dark:text-slate-200 max-w-[220px] truncate">
+                      {vorldEmail}
+                    </span>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      text={isVorldLoading ? "..." : "Vorld Logout"}
+                      icon={<LogOut className="h-5 w-5" />}
+                      loading={isVorldLoading}
+                      onClick={handleVorldLogout}
+                    />
+                  </div>
+                ) : (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    text="Sign in with Vorld"
+                    onClick={() => setIsVorldDialogOpen(true)}
+                  />
+                )}
 
                 {!isLoading && isAuthenticated ? (
                   <>
@@ -259,6 +339,37 @@ export function Navbar({ variant }: NavbarProps) {
 
                 {/* Auth Buttons */}
                 <div className="space-y-3">
+                  {/* Vorld auth controls (mobile) */}
+                  {isVorldAuthenticated ? (
+                    <>
+                      <div className="px-4 py-2 rounded-lg bg-white/70 dark:bg-slate-900/60 border border-amber-200 dark:border-amber-700 text-slate-700 dark:text-slate-200 text-sm font-medium truncate">
+                        {vorldEmail}
+                      </div>
+                      <Button
+                        variant="primary"
+                        size="md"
+                        text={isVorldLoading ? "Logging out..." : "Vorld Logout"}
+                        icon={<LogOut className="h-5 w-5" />}
+                        loading={isVorldLoading}
+                        onClick={handleVorldLogout}
+                      />
+                      <hr className="border-amber-200 dark:border-amber-700" />
+                    </>
+                  ) : (
+                    <>
+                      <Button
+                        variant="primary"
+                        size="md"
+                        text="Sign in with Vorld"
+                        onClick={() => {
+                          setIsVorldDialogOpen(true);
+                          setIsMenuOpen(false);
+                        }}
+                      />
+                      <hr className="border-amber-200 dark:border-amber-700" />
+                    </>
+                  )}
+
                   {!isLoading && isAuthenticated ? (
                     <>
                       <Button
@@ -331,6 +442,12 @@ export function Navbar({ variant }: NavbarProps) {
           cancelText="Cancel"
         />
       </div>
+
+      <VorldAuthDialog
+        isOpen={isVorldDialogOpen}
+        onClose={() => setIsVorldDialogOpen(false)}
+        onSuccess={handleVorldAuthSuccess}
+      />
     </>
   );
 }

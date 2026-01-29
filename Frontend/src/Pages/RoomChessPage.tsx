@@ -9,6 +9,15 @@ import { useEffect, useMemo, memo, useCallback, useState, useRef } from "react";
 import { roomSocketManager } from "../lib/RoomSocketManager";
 import { useUserQuery } from "../hooks/useUserQuery";
 import { ArrowLeft } from "lucide-react";
+import {
+  ArenaMonitoring,
+  MonitorEvent,
+} from "../Components/room/ArenaMonitoring";
+import {
+  ArenaNotification,
+  ArenaNotificationData,
+} from "../Components/room/ArenaNotification";
+import { ArenaGameService, GameState } from "../lib/arenaGameService";
 
 // Memoized Game Controls Component
 const GameControls = memo(
@@ -52,9 +61,26 @@ function RoomChessPageComponent() {
   const navigate = useNavigate();
   const { data: user } = useUserQuery();
   const socketInitialized = useRef(false);
+  const arenaServiceRef = useRef<ArenaGameService | null>(null);
 
   // State for resign confirmation dialog
   const [showResignConfirm, setShowResignConfirm] = useState(false);
+  const [arenaGameState, setArenaGameState] = useState<GameState | null>(null);
+  const [statusLabel, setStatusLabel] = useState<
+    "pending" | "live" | "completed" | "stopped" | null
+  >(null);
+  const [monitorCountdown, setMonitorCountdown] = useState<number | null>(null);
+  const [monitorArenaActive, setMonitorArenaActive] = useState(false);
+  const [monitorEvents, setMonitorEvents] = useState<MonitorEvent[]>([]);
+  const [currentCycle, setCurrentCycle] = useState<any>(null);
+  const [lastBoost, setLastBoost] = useState<any>(null);
+  const [lastDrop, setLastDrop] = useState<any>(null);
+  const [streamUrl, setStreamUrl] = useState("");
+  const [isArenaLoading, setIsArenaLoading] = useState(false);
+  const [showDisconnect, setShowDisconnect] = useState(false);
+  const [notification, setNotification] =
+    useState<ArenaNotificationData | null>(null);
+  const [lastBoostCycleUpdate, setLastBoostCycleUpdate] = useState<any>(null);
 
   // ✅ Optimized: Use selective subscriptions to prevent unnecessary re-renders
   const roomCode = useGameStore((state) => state.roomId);
@@ -75,12 +101,236 @@ function RoomChessPageComponent() {
     [gameStatus]
   );
 
+  // Auto-clear arena notification
+  useEffect(() => {
+    if (!notification) return;
+    const timer = setTimeout(() => setNotification(null), 5000);
+    return () => clearTimeout(timer);
+  }, [notification]);
+
+  // Cleanup arena service on unmount
+  useEffect(() => {
+    return () => {
+      arenaServiceRef.current?.disconnect();
+    };
+  }, []);
+
   // Format timer for display (MM:SS)
   const formatTimer = (seconds: number) => {
     const mins = Math.floor(seconds / 60);
     const secs = seconds % 60;
     return `${mins}:${secs.toString().padStart(2, "0")}`;
   };
+
+  const ensureArenaService = useCallback(() => {
+    if (!arenaServiceRef.current) {
+      arenaServiceRef.current = new ArenaGameService();
+
+      // Wire handlers once
+      arenaServiceRef.current.onArenaCountdownStarted = (data) => {
+        setStatusLabel("pending");
+        setMonitorCountdown(data?.secondsRemaining ?? null);
+        setMonitorEvents((prev) => [
+          ...prev,
+          { type: "arena_countdown_started", data, timestamp: new Date() },
+        ]);
+      };
+
+      arenaServiceRef.current.onCountdownUpdate = (data) => {
+        setMonitorCountdown(data?.secondsRemaining ?? null);
+        setMonitorEvents((prev) => [
+          ...prev,
+          { type: "countdown_update", data, timestamp: new Date() },
+        ]);
+      };
+
+      arenaServiceRef.current.onArenaBegins = (data) => {
+        setStatusLabel("live");
+        setMonitorArenaActive(true);
+        setMonitorEvents((prev) => [
+          ...prev,
+          { type: "arena_begins", data, timestamp: new Date() },
+        ]);
+      };
+
+      arenaServiceRef.current.onPlayerBoostActivated = (data) => {
+        setLastBoost(data);
+        setMonitorEvents((prev) => [
+          ...prev,
+          { type: "player_boost_activated", data, timestamp: new Date() },
+        ]);
+
+        const boostAmount =
+          Number(data?.boostAmount) || Number(data?.currentCyclePoints) || 0;
+        const boosterName =
+          data?.boosterUsername || data?.playerName || "Viewer";
+        setNotification({
+          type: "boost",
+          boosterName,
+          boostAmount,
+        });
+      };
+
+      arenaServiceRef.current.onBoostCycleUpdate = (data) => {
+        const cycle = data?.currentCycle || data?.cycle || null;
+        setCurrentCycle(cycle);
+        setLastBoostCycleUpdate(data);
+        setMonitorEvents((prev) => [
+          ...prev,
+          { type: "boost_cycle_update", data, timestamp: new Date() },
+        ]);
+      };
+
+      arenaServiceRef.current.onBoostCycleComplete = (data) => {
+        setMonitorEvents((prev) => [
+          ...prev,
+          { type: "boost_cycle_complete", data, timestamp: new Date() },
+        ]);
+      };
+
+      arenaServiceRef.current.onPackageDrop = (data) => {
+        const playerPackageDrops = data?.playerPackageDrops || [];
+        const playerWithPackage = playerPackageDrops.find(
+          (p: any) => p.eligiblePackages && p.eligiblePackages.length > 0
+        );
+        const packageData = playerWithPackage?.eligiblePackages?.[0];
+        const packageName = packageData?.name || "Unknown Package";
+        const packageImage = packageData?.image;
+        const playerName = playerWithPackage?.playerName || "Unknown";
+        const playerPoints = playerWithPackage?.playerPoints || 0;
+        const cost = packageData?.cost || 0;
+        const stats = packageData?.stats || [];
+        const dropInfo = {
+          packageName,
+          packageImage,
+          playerName,
+          playerPoints,
+          cost,
+          stats,
+        };
+
+        setLastDrop(dropInfo);
+        setMonitorEvents((prev) => [
+          ...prev,
+          { type: "package_drop", data: dropInfo, timestamp: new Date() },
+        ]);
+        setNotification({
+          type: "package",
+          packageName,
+          message: `${playerName} unlocked ${packageName} (cost ${cost})`,
+        });
+      };
+
+      arenaServiceRef.current.onImmediateItemDrop = (data) => {
+        const itemData = data?.item || data;
+        const packageData = data?.package || data;
+        const itemName =
+          itemData?.name || packageData?.name || data?.itemName || "Unknown Item";
+        const purchaserUsername = data?.purchaserUsername || "Unknown";
+        const targetPlayerName = data?.targetPlayerName || "Unknown";
+        const cost = data?.cost || packageData?.cost || itemData?.cost || 0;
+
+        setMonitorEvents((prev) => [
+          ...prev,
+          { type: "immediate_item_drop", data, timestamp: new Date() },
+        ]);
+
+        setNotification({
+          type: "item",
+          itemName,
+          cost,
+          targetPlayerName,
+          purchaserName: purchaserUsername,
+        });
+      };
+
+      arenaServiceRef.current.onEventTriggered = (data) => {
+        setMonitorEvents((prev) => [
+          ...prev,
+          { type: "event_triggered", data, timestamp: new Date() },
+        ]);
+      };
+
+      arenaServiceRef.current.onPlayerJoined = (data) => {
+        setMonitorEvents((prev) => [
+          ...prev,
+          { type: "player_joined", data, timestamp: new Date() },
+        ]);
+      };
+
+      arenaServiceRef.current.onGameCompleted = (data) => {
+        setStatusLabel("completed");
+        setMonitorEvents((prev) => [
+          ...prev,
+          { type: "game_completed", data, timestamp: new Date() },
+        ]);
+      };
+
+      arenaServiceRef.current.onGameStopped = (data) => {
+        setStatusLabel("stopped");
+        setMonitorArenaActive(false);
+        setMonitorEvents((prev) => [
+          ...prev,
+          { type: "game_stopped", data, timestamp: new Date() },
+        ]);
+      };
+    }
+    return arenaServiceRef.current;
+  }, []);
+
+  const handleArenaConnect = useCallback(async () => {
+    if (!isRoomCreator) return;
+    const token =
+      typeof window !== "undefined" ? localStorage.getItem("authToken") : null;
+    if (!token) {
+      setNotification({
+        type: "info",
+        message: "Missing Vorld auth token. Please sign in with Vorld.",
+      });
+      return;
+    }
+
+    const service = ensureArenaService();
+    setIsArenaLoading(true);
+    try {
+      const res = await service.initializeGame(streamUrl, token);
+      console.log("res initializeGame", res);
+      if (res.success && res.data) {
+        setArenaGameState(res.data);
+        const status =
+          res.data.status === "active"
+            ? "live"
+            : res.data.status === "completed"
+            ? "completed"
+            : "pending";
+        setStatusLabel(status);
+        setMonitorArenaActive(!!res.data.arenaActive);
+        setShowDisconnect(true);
+      } else {
+        setNotification({
+          type: "info",
+          message: res.error || "Failed to connect arena.",
+        });
+      }
+    } catch (err) {
+      console.error("Arena connect failed", err);
+      setNotification({
+        type: "info",
+        message: "Arena connection failed.",
+      });
+    } finally {
+      setIsArenaLoading(false);
+    }
+  }, [ensureArenaService, isRoomCreator, streamUrl]);
+
+  const handleArenaDisconnect = useCallback(() => {
+    arenaServiceRef.current?.disconnect();
+    setArenaGameState(null);
+    setMonitorArenaActive(false);
+    setMonitorCountdown(null);
+    setStatusLabel("stopped");
+    setShowDisconnect(false);
+  }, []);
 
   // ✅ Memoize callback functions to prevent re-creation
   const handleStartGame = useCallback(() => {
@@ -186,6 +436,10 @@ function RoomChessPageComponent() {
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 via-amber-50 to-orange-50 dark:from-black dark:via-gray-900 dark:to-amber-950 p-4">
+      <ArenaNotification
+        notification={notification}
+        onClear={() => setNotification(null)}
+      />
       <div className="w-full max-w-7xl mx-auto flex flex-col gap-4">
         {/* Back Button */}
         <button
@@ -195,6 +449,24 @@ function RoomChessPageComponent() {
           <ArrowLeft size={18} />
           <span className="text-sm">Back to Home</span>
         </button>
+
+        <ArenaMonitoring
+          arenaGameState={arenaGameState}
+          statusLabel={statusLabel}
+          monitorCountdown={monitorCountdown}
+          monitorArenaActive={monitorArenaActive}
+          monitorEvents={monitorEvents}
+          currentCycle={currentCycle || lastBoostCycleUpdate}
+          lastBoost={lastBoost}
+          lastDrop={lastDrop}
+          streamUrl={streamUrl}
+          onStreamUrlChange={setStreamUrl}
+          onConnect={handleArenaConnect}
+          onDisconnect={handleArenaDisconnect}
+          isLoading={isArenaLoading}
+          showDisconnect={showDisconnect}
+          isGameCreator={isRoomCreator}
+        />
 
         {/* Room Header */}
         <RoomHeader

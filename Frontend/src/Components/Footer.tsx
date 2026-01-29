@@ -69,7 +69,7 @@ export function Footer() {
           transition={{ delay: 0.4, duration: 0.6 }}
         >
           <motion.a
-            href=""
+            href="https://github.com/kunalcode12/chess-v2"
             target="_blank"
             rel="noopener noreferrer"
             whileHover={{ scale: 1.25, rotate: 5 }}
