@@ -103,6 +103,8 @@ export const GameMessages = {
   ROOM_CHAT: "room_chat",
   LEAVE_ROOM: "leave_room",
   ROOM_LEFT: "room_left",
+  ROOM_TAKEBACK: "room_takeback",
+  ROOM_ARENA_EVENT: "room_arena_event",
   // Queue related messages
   ALREADY_IN_QUEUE: "already_in_queue",
   QUEUE_EXPIRED: "queue_expired",
@@ -184,6 +186,9 @@ export interface RoomGamePayload {
   roomId?: string;
   turn?: string;
   currentUserId?: number;
+  /** ROOM_ARENA_EVENT: event type and inner payload when relaying arena events */
+  eventType?: string;
+  payload?: any;
   chat?: Array<{
     sender: number;
     message: string;

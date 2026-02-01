@@ -3,12 +3,16 @@ import { showMessage } from "../Components";
 import { GameMessages, MovePayload, RoomGameMessage } from "../types/chess";
 import { launchConfetti } from "./confetti";
 
+/** Callback for relayed arena events (for non-creator / black). */
+export type OnArenaEventCallback = (eventType: string, payload: any) => void;
+
 export class RoomSocketManager {
   private socket: WebSocket | null = null;
   private reconnectAttempts = 0;
   private maxReconnectAttempts = 3;
   private isManuallyDisconnecting = false;
   private reconnectTimeout: number | null = null;
+  private onArenaEventCb: OnArenaEventCallback | null = null;
 
   public connect(): Promise<void> {
     // If already connected, return immediately
@@ -187,6 +191,7 @@ export class RoomSocketManager {
           validMoves: payload.validMoves || [],
           moves: [],
           capturedPieces: [],
+          shieldOwner: null,
           isRoomCreator: currentGameState.isRoomCreator,
           roomStatus: "ACTIVE",
         });
@@ -224,6 +229,25 @@ export class RoomSocketManager {
           updateTimers(payload.whiteTimer, payload.blackTimer);
         }
         break;
+
+      case GameMessages.ROOM_TAKEBACK: {
+        const { fen: tbFen, moves: tbMoves, validMoves: tbValidMoves, capturedPieces: tbCaptured, whiteTimer: tbWhite, blackTimer: tbBlack } = payload;
+        useGameStore.setState({
+          fen: tbFen ?? useGameStore.getState().fen,
+          moves: Array.isArray(tbMoves) ? tbMoves : [],
+          validMoves: Array.isArray(tbValidMoves) ? tbValidMoves : [],
+          capturedPieces: Array.isArray(tbCaptured) ? tbCaptured : [],
+          selectedSquare: null,
+          shieldOwner: null,
+        });
+        if (tbWhite !== undefined && tbBlack !== undefined) {
+          updateTimers(tbWhite, tbBlack);
+        }
+        showMessage("🛡️ Takeback", "Last two moves were reverted.", {
+          type: "info",
+        });
+        break;
+      }
 
       case GameMessages.ROOM_GAME_OVER: {
         if (payload.fen) setFen(payload.fen);
@@ -589,6 +613,24 @@ export class RoomSocketManager {
         break;
       }
 
+      case GameMessages.WRONG_ROOM_MESSAGE:
+        useGameStore.getState().setShieldOwner(null);
+        showMessage(
+          "Takeback unavailable",
+          payload.message || "Invalid action or takeback not allowed.",
+          { type: "warning" }
+        );
+        break;
+
+      case GameMessages.ROOM_ARENA_EVENT: {
+        const eventType = payload?.eventType;
+        const eventPayload = payload?.payload ?? payload;
+        if (eventType && this.onArenaEventCb) {
+          this.onArenaEventCb(eventType, eventPayload);
+        }
+        break;
+      }
+
       default:
         console.warn(`Unknown room message type: ${type}`);
     }
@@ -615,6 +657,27 @@ export class RoomSocketManager {
     this.send({
       type: GameMessages.ROOM_LEAVE_GAME,
       payload: { roomGameId },
+    });
+  }
+
+  public sendTakeback(roomGameId: number) {
+    this.send({
+      type: GameMessages.ROOM_TAKEBACK,
+      payload: { roomGameId: Number(roomGameId) },
+    });
+  }
+
+  /** Register callback for relayed arena events (used by non-creator / black). */
+  public setOnArenaEvent(cb: OnArenaEventCallback | null) {
+    this.onArenaEventCb = cb;
+  }
+
+  /** Send arena event to backend so it can be relayed to the other player (creator only). */
+  public sendArenaEvent(roomCode: string, eventType: string, payload: any) {
+    if (!roomCode) return;
+    this.send({
+      type: GameMessages.ROOM_ARENA_EVENT,
+      payload: { roomCode, eventType, payload },
     });
   }
 

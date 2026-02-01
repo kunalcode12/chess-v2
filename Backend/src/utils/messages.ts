@@ -67,6 +67,8 @@ export const RoomMessages = {
   LEAVE_ROOM: 'leave_room',
   ROOM_CHAT: 'room_chat',
   ROOM_LEAVE_GAME: 'room_leave_game',
+  ROOM_TAKEBACK: 'room_takeback',
+  ROOM_ARENA_EVENT: 'room_arena_event',
 
   // Server -> Client
   ASSIGN_ID_FOR_ROOM: 'assign_id_for_room',

@@ -18,6 +18,10 @@ import {
   ArenaNotificationData,
 } from "../Components/room/ArenaNotification";
 import { ArenaGameService, GameState } from "../lib/arenaGameService";
+import {
+  parseImmediateItemDrop,
+  isShieldMoveItem,
+} from "../lib/immediateItemDropManager";
 
 // Memoized Game Controls Component
 const GameControls = memo(
@@ -81,6 +85,8 @@ function RoomChessPageComponent() {
   const [notification, setNotification] =
     useState<ArenaNotificationData | null>(null);
   const [lastBoostCycleUpdate, setLastBoostCycleUpdate] = useState<any>(null);
+  const applyArenaEventRef = useRef<(eventType: string, payload: any) => void>(() => {});
+  const lastSyncedArenaToOpponentId = useRef<number | null>(null);
 
   // ✅ Optimized: Use selective subscriptions to prevent unnecessary re-renders
   const roomCode = useGameStore((state) => state.roomId);
@@ -100,6 +106,159 @@ function RoomChessPageComponent() {
     () => gameStatus === GameMessages.GAME_ACTIVE,
     [gameStatus]
   );
+
+  // Apply relayed arena events (for non-creator / black). Mirrors creator's arena handlers.
+  const applyArenaEvent = useCallback((eventType: string, payload: any) => {
+    const addEvent = (type: string, data: any) =>
+      setMonitorEvents((prev) => [...prev, { type, data, timestamp: new Date() }]);
+
+    switch (eventType) {
+      case "arena_initial_state":
+        setArenaGameState(payload ?? null);
+        if (payload) {
+          const status =
+            payload.status === "active"
+              ? "live"
+              : payload.status === "completed"
+                ? "completed"
+                : "pending";
+          setStatusLabel(status);
+          setMonitorArenaActive(!!payload.arenaActive);
+        }
+        break;
+      case "arena_countdown_started":
+        setStatusLabel("pending");
+        setMonitorCountdown(payload?.secondsRemaining ?? null);
+        addEvent("arena_countdown_started", payload);
+        break;
+      case "countdown_update":
+        setMonitorCountdown(payload?.secondsRemaining ?? null);
+        addEvent("countdown_update", payload);
+        break;
+      case "arena_begins":
+        setStatusLabel("live");
+        setMonitorArenaActive(true);
+        addEvent("arena_begins", payload);
+        break;
+      case "player_boost_activated":
+        setLastBoost(payload);
+        addEvent("player_boost_activated", payload);
+        setNotification({
+          type: "boost",
+          boosterName:
+            payload?.boosterUsername || payload?.playerName || "Viewer",
+          boostAmount:
+            Number(payload?.boostAmount) ||
+            Number(payload?.currentCyclePoints) ||
+            0,
+        });
+        break;
+      case "boost_cycle_update":
+        setCurrentCycle(payload?.currentCycle || payload?.cycle || null);
+        setLastBoostCycleUpdate(payload);
+        addEvent("boost_cycle_update", payload);
+        break;
+      case "boost_cycle_complete":
+        addEvent("boost_cycle_complete", payload);
+        break;
+      case "package_drop": {
+        const playerPackageDrops = payload?.playerPackageDrops || [];
+        const playerWithPackage = playerPackageDrops.find(
+          (p: any) => p.eligiblePackages && p.eligiblePackages.length > 0
+        );
+        const packageData = playerWithPackage?.eligiblePackages?.[0];
+        const dropInfo = packageData
+          ? {
+              packageName: packageData?.name || "Unknown Package",
+              packageImage: packageData?.image,
+              playerName: playerWithPackage?.playerName || "Unknown",
+              playerPoints: playerWithPackage?.playerPoints || 0,
+              cost: packageData?.cost || 0,
+              stats: packageData?.stats || [],
+            }
+          : payload;
+        setLastDrop(dropInfo);
+        addEvent("package_drop", dropInfo);
+        setNotification({
+          type: "package",
+          packageName: dropInfo.packageName || "Unknown",
+          message: `${dropInfo.playerName || "Someone"} unlocked a package`,
+        });
+        break;
+      }
+      case "immediate_item_drop": {
+        const itemData = payload?.item || payload;
+        const packageData = payload?.package || payload;
+        const itemName =
+          itemData?.name ||
+          packageData?.name ||
+          payload?.itemName ||
+          "Unknown Item";
+        const purchaserUsername = payload?.purchaserUsername || "Unknown";
+        const targetPlayerName = payload?.targetPlayerName || "Unknown";
+        const cost =
+          payload?.cost || packageData?.cost || itemData?.cost || 0;
+        addEvent("immediate_item_drop", payload);
+        setNotification({
+          type: "item",
+          itemName,
+          cost,
+          targetPlayerName,
+          purchaserName: purchaserUsername,
+        });
+        const parsed = parseImmediateItemDrop(payload);
+        if (parsed && isShieldMoveItem(parsed) && parsed.targetColor != null) {
+          useGameStore.getState().setShieldOwner(parsed.targetColor);
+        }
+        break;
+      }
+      case "event_triggered":
+        addEvent("event_triggered", payload);
+        break;
+      case "player_joined":
+        addEvent("player_joined", payload);
+        break;
+      case "game_completed":
+        setStatusLabel("completed");
+        addEvent("game_completed", payload);
+        break;
+      case "game_stopped":
+        setStatusLabel("stopped");
+        setMonitorArenaActive(false);
+        addEvent("game_stopped", payload);
+        break;
+      default:
+        break;
+    }
+  }, []);
+
+  useEffect(() => {
+    applyArenaEventRef.current = applyArenaEvent;
+  }, [applyArenaEvent]);
+
+  // Register relayed arena event handler (non-creator receives events here)
+  useEffect(() => {
+    roomSocketManager.setOnArenaEvent((eventType, payload) => {
+      applyArenaEventRef.current?.(eventType, payload);
+    });
+    return () => {
+      roomSocketManager.setOnArenaEvent(null);
+    };
+  }, []);
+
+  // When joiner (black) joins and creator already has arena connected, sync initial arena state once
+  useEffect(() => {
+    if (
+      !isRoomCreator ||
+      !arenaGameState ||
+      !roomCode ||
+      !opponentId ||
+      lastSyncedArenaToOpponentId.current === opponentId
+    )
+      return;
+    lastSyncedArenaToOpponentId.current = opponentId;
+    roomSocketManager.sendArenaEvent(roomCode, "arena_initial_state", arenaGameState);
+  }, [isRoomCreator, arenaGameState, roomCode, opponentId]);
 
   // Auto-clear arena notification
   useEffect(() => {
@@ -134,6 +293,8 @@ function RoomChessPageComponent() {
           ...prev,
           { type: "arena_countdown_started", data, timestamp: new Date() },
         ]);
+        const roomId = useGameStore.getState().roomId;
+        if (roomId) roomSocketManager.sendArenaEvent(roomId, "arena_countdown_started", data);
       };
 
       arenaServiceRef.current.onCountdownUpdate = (data) => {
@@ -142,6 +303,8 @@ function RoomChessPageComponent() {
           ...prev,
           { type: "countdown_update", data, timestamp: new Date() },
         ]);
+        const roomId = useGameStore.getState().roomId;
+        if (roomId) roomSocketManager.sendArenaEvent(roomId, "countdown_update", data);
       };
 
       arenaServiceRef.current.onArenaBegins = (data) => {
@@ -151,6 +314,8 @@ function RoomChessPageComponent() {
           ...prev,
           { type: "arena_begins", data, timestamp: new Date() },
         ]);
+        const roomId = useGameStore.getState().roomId;
+        if (roomId) roomSocketManager.sendArenaEvent(roomId, "arena_begins", data);
       };
 
       arenaServiceRef.current.onPlayerBoostActivated = (data) => {
@@ -169,6 +334,8 @@ function RoomChessPageComponent() {
           boosterName,
           boostAmount,
         });
+        const roomId = useGameStore.getState().roomId;
+        if (roomId) roomSocketManager.sendArenaEvent(roomId, "player_boost_activated", data);
       };
 
       arenaServiceRef.current.onBoostCycleUpdate = (data) => {
@@ -179,6 +346,8 @@ function RoomChessPageComponent() {
           ...prev,
           { type: "boost_cycle_update", data, timestamp: new Date() },
         ]);
+        const roomId = useGameStore.getState().roomId;
+        if (roomId) roomSocketManager.sendArenaEvent(roomId, "boost_cycle_update", data);
       };
 
       arenaServiceRef.current.onBoostCycleComplete = (data) => {
@@ -186,6 +355,8 @@ function RoomChessPageComponent() {
           ...prev,
           { type: "boost_cycle_complete", data, timestamp: new Date() },
         ]);
+        const roomId = useGameStore.getState().roomId;
+        if (roomId) roomSocketManager.sendArenaEvent(roomId, "boost_cycle_complete", data);
       };
 
       arenaServiceRef.current.onPackageDrop = (data) => {
@@ -219,6 +390,8 @@ function RoomChessPageComponent() {
           packageName,
           message: `${playerName} unlocked ${packageName} (cost ${cost})`,
         });
+        const roomId = useGameStore.getState().roomId;
+        if (roomId) roomSocketManager.sendArenaEvent(roomId, "package_drop", data);
       };
 
       arenaServiceRef.current.onImmediateItemDrop = (data) => {
@@ -242,6 +415,14 @@ function RoomChessPageComponent() {
           targetPlayerName,
           purchaserName: purchaserUsername,
         });
+
+        // Apply in-game effects (e.g. Shield Move → takeback for target player)
+        const parsed = parseImmediateItemDrop(data);
+        if (parsed && isShieldMoveItem(parsed) && parsed.targetColor != null) {
+          useGameStore.getState().setShieldOwner(parsed.targetColor);
+        }
+        const roomId = useGameStore.getState().roomId;
+        if (roomId) roomSocketManager.sendArenaEvent(roomId, "immediate_item_drop", data);
       };
 
       arenaServiceRef.current.onEventTriggered = (data) => {
@@ -249,6 +430,8 @@ function RoomChessPageComponent() {
           ...prev,
           { type: "event_triggered", data, timestamp: new Date() },
         ]);
+        const roomId = useGameStore.getState().roomId;
+        if (roomId) roomSocketManager.sendArenaEvent(roomId, "event_triggered", data);
       };
 
       arenaServiceRef.current.onPlayerJoined = (data) => {
@@ -256,6 +439,8 @@ function RoomChessPageComponent() {
           ...prev,
           { type: "player_joined", data, timestamp: new Date() },
         ]);
+        const roomId = useGameStore.getState().roomId;
+        if (roomId) roomSocketManager.sendArenaEvent(roomId, "player_joined", data);
       };
 
       arenaServiceRef.current.onGameCompleted = (data) => {
@@ -264,6 +449,8 @@ function RoomChessPageComponent() {
           ...prev,
           { type: "game_completed", data, timestamp: new Date() },
         ]);
+        const roomId = useGameStore.getState().roomId;
+        if (roomId) roomSocketManager.sendArenaEvent(roomId, "game_completed", data);
       };
 
       arenaServiceRef.current.onGameStopped = (data) => {
@@ -273,6 +460,8 @@ function RoomChessPageComponent() {
           ...prev,
           { type: "game_stopped", data, timestamp: new Date() },
         ]);
+        const roomId = useGameStore.getState().roomId;
+        if (roomId) roomSocketManager.sendArenaEvent(roomId, "game_stopped", data);
       };
     }
     return arenaServiceRef.current;
@@ -306,6 +495,8 @@ function RoomChessPageComponent() {
         setStatusLabel(status);
         setMonitorArenaActive(!!res.data.arenaActive);
         setShowDisconnect(true);
+        const roomId = useGameStore.getState().roomId;
+        if (roomId) roomSocketManager.sendArenaEvent(roomId, "arena_initial_state", res.data);
       } else {
         setNotification({
           type: "info",

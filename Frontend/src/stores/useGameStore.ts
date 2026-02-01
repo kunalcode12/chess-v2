@@ -69,6 +69,9 @@ interface GameState {
   drawOfferSent: boolean;
   // drawOfferCount: number;
 
+  /** Arena Shield Move: which color has the takeback shield ('w' | 'b' | null). */
+  shieldOwner: Color | null;
+
   //room-state
   roomId: string;
   isRoomCreator: boolean;
@@ -97,6 +100,7 @@ interface GameState {
   // setDrawOfferCount: (count: number) => void;
   setDrawOfferSent: (sent: boolean) => void;
   setDrawOfferReceived: (received: boolean) => void;
+  setShieldOwner: (color: Color | null) => void;
   cancelSearch: () => void;
 
   // Room actions
@@ -155,6 +159,8 @@ export const useGameStore = create<GameState>()(
       drawOfferSent: false,
       // drawOfferCount: 3,
 
+      shieldOwner: null,
+
       // ✅ Initial room state
       roomId: "",
       isRoomCreator: false,
@@ -196,6 +202,7 @@ export const useGameStore = create<GameState>()(
           loser: null,
           drawOfferReceived: false,
           drawOfferSent: false,
+          shieldOwner: null,
         }),
 
       processServerMove: (payload) => {
@@ -227,6 +234,7 @@ export const useGameStore = create<GameState>()(
           oppConnected: true,
           drawOfferReceived: false,
           drawOfferSent: false,
+          shieldOwner: null,
           // Preserve room state during reconnection, but update opponent info from payload
           isRoomCreator: state.isRoomCreator,
           roomId: state.roomId,
@@ -250,6 +258,7 @@ export const useGameStore = create<GameState>()(
           validMoves: [],
           drawOfferReceived: false,
           drawOfferSent: false,
+          shieldOwner: null,
         }),
 
       resetGame: () =>
@@ -271,11 +280,13 @@ export const useGameStore = create<GameState>()(
           capturedPieces: [],
           drawOfferReceived: false,
           drawOfferSent: false,
+          shieldOwner: null,
         }),
 
       setSelectedSquare: (square) => set({ selectedSquare: square }),
       setDrawOfferSent: (sent) => set({ drawOfferSent: sent }),
       setDrawOfferReceived: (received) => set({ drawOfferReceived: received }),
+      setShieldOwner: (color) => set({ shieldOwner: color }),
 
       cancelSearch: () => {
         SocketManager.getInstance().send({
@@ -535,6 +546,7 @@ export const useGameStore = create<GameState>()(
           roomGameId: null,
           roomStatus: null,
           chatMsg: [],
+          shieldOwner: null,
           // Also reset game state
           gameStatus: GameMessages.INIT_GAME,
           gameStarted: false,

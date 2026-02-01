@@ -12,6 +12,7 @@ import {
   handleRoomDrawOffer,
   handleRoomDrawAcceptance,
   handleRoomDrawRejection,
+  handleRoomTakeback,
   validateRoomGamePayload,
 } from '../Services/RoomGameServices';
 import provideValidMoves, { parseChat, sendMessage } from '../utils/chessUtils';
@@ -904,6 +905,62 @@ class RoomManager {
           roomGameId,
           this.roomSocketManager
         );
+      } else if (type === RoomMessages.ROOM_TAKEBACK || type === 'room_takeback') {
+        const roomGameId = payload?.roomGameId ?? payload?.gameId;
+        if (roomGameId == null) {
+          userSocket.send(
+            JSON.stringify({
+              type: ErrorMessages.PAYLOAD_ERROR,
+              payload: { message: 'Missing roomGameId for takeback' },
+            })
+          );
+          return;
+        }
+        const gameExists = await redis.exists(`room-game:${roomGameId}`);
+
+        if (!gameExists) {
+          await this.restoreGameFromDB(roomGameId);
+        }
+        await handleRoomTakeback(
+          userId,
+          userSocket,
+          Number(roomGameId),
+          this.roomSocketManager
+        );
+      } else if (type === RoomMessages.ROOM_ARENA_EVENT || type === 'room_arena_event') {
+        const { roomCode, eventType, payload: eventPayload } = payload;
+        const room = await pc.room.findUnique({
+          where: { code: roomCode },
+          select: { createdById: true, joinedById: true },
+        });
+        if (!room) {
+          userSocket.send(
+            JSON.stringify({
+              type: RoomMessages.ROOM_NOT_FOUND,
+              payload: { message: 'Room not found' },
+            })
+          );
+          return;
+        }
+        if (room.createdById !== userId) {
+          userSocket.send(
+            JSON.stringify({
+              type: ErrorMessages.UNAUTHORIZED,
+              payload: { message: 'Only the room creator can relay arena events' },
+            })
+          );
+          return;
+        }
+        const joinerId = room.joinedById;
+        if (joinerId) {
+          const joinerSocket = this.roomSocketManager.get(joinerId);
+          joinerSocket?.send(
+            JSON.stringify({
+              type: RoomMessages.ROOM_ARENA_EVENT,
+              payload: { eventType, payload: eventPayload ?? payload.payload ?? {} },
+            })
+          );
+        }
       } else {
         userSocket.send(
           JSON.stringify({

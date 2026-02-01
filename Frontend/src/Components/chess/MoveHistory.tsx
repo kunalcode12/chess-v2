@@ -1,7 +1,9 @@
 import { memo, useMemo, useEffect, useState, useCallback } from "react";
 import { useGameStore } from "../../stores/useGameStore";
-import { Handshake, X, Clock } from "lucide-react";
+import { Handshake, X, Clock, Shield } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
+import { roomSocketManager } from "../../lib/RoomSocketManager";
+import { GameMessages } from "../../types/chess";
 
 interface MovePairProps {
   moveNumber: number;
@@ -182,9 +184,72 @@ const DrawOfferBanner = memo(() => {
 });
 DrawOfferBanner.displayName = "DrawOfferBanner";
 
+// Shield badge: show next to W or B when that side has the Shield Move item; clickable only on their turn
+const ShieldBadge = memo(
+  ({
+    side,
+    hasShield,
+    canUse,
+    onUse,
+  }: {
+    side: "w" | "b";
+    hasShield: boolean;
+    canUse: boolean;
+    onUse: () => void;
+  }) => {
+    if (!hasShield) return null;
+    const label = side === "w" ? "White" : "Black";
+    const title = canUse
+      ? "Use takeback (revert last 2 moves)"
+      : "Takeback available on your turn only";
+    return (
+      <button
+        type="button"
+        onClick={canUse ? onUse : undefined}
+        disabled={!canUse}
+        title={title}
+        className={`flex items-center justify-center w-8 h-8 sm:w-9 sm:h-9 rounded-lg flex-shrink-0 transition-all ${
+          canUse
+            ? "bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 hover:bg-amber-200 dark:hover:bg-amber-900/60 cursor-pointer shadow-md"
+            : "bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-400 cursor-default opacity-80"
+        }`}
+        aria-label={`${label} shield - ${title}`}
+      >
+        <Shield className="w-4 h-4 sm:w-5 sm:h-5" />
+      </button>
+    );
+  }
+);
+ShieldBadge.displayName = "ShieldBadge";
+
 // Captured Pieces Component
 const CapturedPieces = memo(() => {
   const capturedPieces = useGameStore((state) => state.capturedPieces);
+  const shieldOwner = useGameStore((state) => state.shieldOwner);
+  const color = useGameStore((state) => state.color);
+  const fen = useGameStore((state) => state.fen);
+  const roomGameId = useGameStore((state) => state.roomGameId);
+  const gameStatus = useGameStore((state) => state.gameStatus);
+  const turn = useMemo(() => (fen ? fen.split(" ")[1] : null) as "w" | "b" | null, [fen]);
+  const isGameActive = gameStatus === GameMessages.GAME_ACTIVE;
+  const canUseShieldWhite =
+    isGameActive &&
+    shieldOwner === "w" &&
+    turn === "w" &&
+    color === "w" &&
+    roomGameId != null;
+  const canUseShieldBlack =
+    isGameActive &&
+    shieldOwner === "b" &&
+    turn === "b" &&
+    color === "b" &&
+    roomGameId != null;
+
+  const handleUseTakeback = useCallback(() => {
+    const id = useGameStore.getState().roomGameId;
+    if (id == null) return;
+    roomSocketManager.sendTakeback(id);
+  }, []);
 
   // Group pieces by type and count them
   const groupPieces = (pieces: string[]) => {
@@ -204,7 +269,10 @@ const CapturedPieces = memo(() => {
     capturedPieces.filter((piece) => piece.startsWith("w"))
   ); // White pieces captured by black
 
-  if (capturedPieces.length === 0) return null;
+  const showCapturedSection =
+    capturedPieces.length > 0 || shieldOwner === "w" || shieldOwner === "b";
+
+  if (!showCapturedSection) return null;
 
   return (
     <div className="mb-4 sm:mb-6 p-3 sm:p-4 bg-slate-50 dark:bg-slate-800/50 rounded-xl border border-slate-200 dark:border-slate-700">
@@ -219,6 +287,12 @@ const CapturedPieces = memo(() => {
               W
             </span>
           </div>
+          <ShieldBadge
+            side="w"
+            hasShield={shieldOwner === "w"}
+            canUse={!!canUseShieldWhite}
+            onUse={handleUseTakeback}
+          />
           <div className="flex items-center gap-2 flex-wrap">
             {capturedByWhite.length > 0 ? (
               capturedByWhite.map(({ piece, count }, index) => (
@@ -251,6 +325,12 @@ const CapturedPieces = memo(() => {
               B
             </span>
           </div>
+          <ShieldBadge
+            side="b"
+            hasShield={shieldOwner === "b"}
+            canUse={!!canUseShieldBlack}
+            onUse={handleUseTakeback}
+          />
           <div className="flex items-center gap-2 flex-wrap">
             {capturedByBlack.length > 0 ? (
               capturedByBlack.map(({ piece, count }, index) => (

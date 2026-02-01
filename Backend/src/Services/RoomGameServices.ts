@@ -497,6 +497,200 @@ export async function handleRoomReconnection(
   roomManager.startRoomTimer();
 }
 
+/** Normalise a move from Redis/DB to { from, to, promotion? } for chess.js */
+function normaliseMove(m: unknown): { from: string; to: string; promotion?: 'q' | 'r' | 'b' | 'n' } | null {
+  if (m == null) return null;
+  if (typeof m === 'string') {
+    const s = m.trim();
+    if (s.length >= 4) {
+      const from = s.slice(0, 2).toLowerCase();
+      const to = s.slice(2, 4).toLowerCase();
+      if (/^[a-h][1-8]$/.test(from) && /^[a-h][1-8]$/.test(to)) {
+        const prom = s.length >= 5 ? s[4].toLowerCase() : undefined;
+        const promotion = prom && ['q', 'r', 'b', 'n'].includes(prom) ? (prom as 'q' | 'r' | 'b' | 'n') : undefined;
+        return { from, to, promotion };
+      }
+    }
+    return null;
+  }
+  if (typeof m !== 'object') return null;
+  const o = m as Record<string, unknown>;
+  const from = typeof o.from === 'string' ? o.from.trim().toLowerCase() : String(o.from ?? '').trim().toLowerCase();
+  const to = typeof o.to === 'string' ? o.to.trim().toLowerCase() : String(o.to ?? '').trim().toLowerCase();
+  if (!from || !to || from.length !== 2 || to.length !== 2) return null;
+  if (!/^[a-h][1-8]$/.test(from) || !/^[a-h][1-8]$/.test(to)) return null;
+  const prom = o.promotion;
+  const promotion =
+    prom === null || prom === undefined
+      ? undefined
+      : ['q', 'r', 'b', 'n'].includes(String(prom).toLowerCase())
+        ? (String(prom).toLowerCase() as 'q' | 'r' | 'b' | 'n')
+        : undefined;
+  return { from, to, promotion };
+}
+
+/**
+ * Reverts the last two moves (one full turn). Only the player whose turn it is
+ * after the takeback may request (shield owner uses on their turn).
+ * Uses replay-from-start (not undo()) because Chess loaded from FEN has no move history.
+ */
+export async function handleRoomTakeback(
+  userId: number,
+  userSocket: WebSocket,
+  gameId: number,
+  socketManager: Map<number, WebSocket>
+): Promise<void> {
+  try {
+    const existingGame = await getRoomGameState(gameId);
+    if (!existingGame) {
+      userSocket.send(
+        JSON.stringify({
+          type: RoomMessages.ROOM_GAME_NOT_FOUND,
+          payload: { message: 'Game not found' },
+        })
+      );
+      return;
+    }
+
+    const rawMoves = existingGame.moves;
+    const moves = Array.isArray(rawMoves) ? rawMoves : [];
+    if (moves.length < 2) {
+      userSocket.send(
+        JSON.stringify({
+          type: RoomMessages.ILLEGAL_ROOM_MOVE,
+          payload: { message: 'Not enough moves to take back (need at least 2)' },
+        })
+      );
+      return;
+    }
+
+    const chess = new Chess();
+    const replayCount = moves.length - 2;
+    for (let i = 0; i < replayCount; i++) {
+      const norm = normaliseMove(moves[i]);
+      if (!norm) {
+        console.error(`[Takeback] Invalid move at index ${i}:`, moves[i]);
+        userSocket.send(
+          JSON.stringify({
+            type: RoomMessages.ILLEGAL_ROOM_MOVE,
+            payload: { message: 'Takeback failed: invalid move data' },
+          })
+        );
+        return;
+      }
+      let applied;
+      try {
+        applied = chess.move(norm);
+      } catch (err) {
+        console.error(`[Takeback] chess.move threw at index ${i}:`, norm, err);
+        userSocket.send(
+          JSON.stringify({
+            type: RoomMessages.ILLEGAL_ROOM_MOVE,
+            payload: { message: 'Takeback failed: could not replay moves' },
+          })
+        );
+        return;
+      }
+      if (!applied) {
+        console.error(`[Takeback] chess.move returned null at index ${i}, fen=${chess.fen()}`, norm);
+        userSocket.send(
+          JSON.stringify({
+            type: RoomMessages.ILLEGAL_ROOM_MOVE,
+            payload: { message: 'Takeback failed: could not replay moves' },
+          })
+        );
+        return;
+      }
+    }
+
+    const turnAfterTakeback = chess.turn();
+    const requesterMustBeUserId =
+      turnAfterTakeback === 'w' ? existingGame.user1 : existingGame.user2;
+    if (userId !== requesterMustBeUserId) {
+      userSocket.send(
+        JSON.stringify({
+          type: GameMessages.WRONG_PLAYER_MOVE,
+          payload: { message: 'Takeback is only available on your turn' },
+        })
+      );
+      return;
+    }
+
+    const newMoves = moves.slice(0, -2);
+    const movesKey = `room-game:${gameId}:moves`;
+    const capturedKey = `room-game:${gameId}:capturedPieces`;
+    await redis.del(movesKey);
+    for (const m of newMoves) {
+      await redis.rPush(movesKey, JSON.stringify(m));
+    }
+
+    const currentCaptured = await redis.lRange(capturedKey, 0, -1);
+    let toRemove = 0;
+    const tempChess = new Chess(chess.fen());
+    const secondLast = normaliseMove(moves[moves.length - 2]);
+    const last = normaliseMove(moves[moves.length - 1]);
+    if (secondLast) {
+      try {
+        const s = tempChess.move(secondLast);
+        if (s?.captured) toRemove++;
+      } catch {
+        // ignore
+      }
+    }
+    if (last) {
+      try {
+        const l = tempChess.move(last);
+        if (l?.captured) toRemove++;
+      } catch {
+        // ignore
+      }
+    }
+    const newCaptured =
+      toRemove === 0
+        ? currentCaptured
+        : currentCaptured.slice(0, -toRemove);
+    await redis.del(capturedKey);
+    for (const p of newCaptured) {
+      await redis.rPush(capturedKey, p);
+    }
+
+    await redis.hSet(`room-game:${gameId}`, {
+      fen: chess.fen(),
+      moveCount: String(newMoves.length),
+    });
+
+    const validMoves = provideValidMoves(chess.fen());
+    const whiteTimer = Number(existingGame.whiteTimer);
+    const blackTimer = Number(existingGame.blackTimer);
+    const payload = {
+      fen: chess.fen(),
+      moves: newMoves,
+      validMoves,
+      capturedPieces: newCaptured,
+      whiteTimer,
+      blackTimer,
+    };
+
+    const takebackMessage = JSON.stringify({
+      type: RoomMessages.ROOM_TAKEBACK,
+      payload,
+    });
+
+    const whiteSocket = socketManager.get(existingGame.user1);
+    const blackSocket = socketManager.get(existingGame.user2);
+    whiteSocket?.send(takebackMessage);
+    blackSocket?.send(takebackMessage);
+  } catch (error) {
+    console.error('Error in handleRoomTakeback:', error);
+    userSocket.send(
+      JSON.stringify({
+        type: RoomMessages.ILLEGAL_ROOM_MOVE,
+        payload: { message: 'Takeback failed. Please try again.' },
+      })
+    );
+  }
+}
+
 export async function handleRoomChat(
   userId: number,
   userSocket: WebSocket,
@@ -580,6 +774,13 @@ export function validateRoomGamePayload(
       break;
     case RoomMessages.LEAVE_ROOM:
       if (!payload.roomId) return 'Missing Room Code';
+      break;
+    case RoomMessages.ROOM_TAKEBACK:
+      if (!payload.roomGameId) return 'Missing roomGameId';
+      break;
+    case RoomMessages.ROOM_ARENA_EVENT:
+      if (!payload.roomCode) return 'Missing roomCode';
+      if (payload.eventType == null || payload.eventType === '') return 'Missing eventType';
       break;
     default:
       return null;
